@@ -1,0 +1,194 @@
+name: Generate Report
+
+on:
+  pull_request:
+    paths: [courses/**]
+    types: [opened, synchronize]
+
+permissions:
+  contents: write
+
+jobs:
+  write-review:
+    if: startsWith(github.event.pull_request.title, 'homework:')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Identify Changed Homework Directory
+        id: find_dir
+        run: |
+          git fetch origin/main --depth=1
+          CHANGED_DIR=$(git diff --name-only origin/main...HEAD | grep "courses/" | grep "REQUIREMENTS.md" | xargs dirname | head -n 1)
+
+          if [ -z "$CHANGED_DIR" ]; then
+            echo "No REQUIREMENTS.md found in changed files. Skipping."
+            echo "skip=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Target directory detected: $CHANGED_DIR"
+          echo "dir=$CHANGED_DIR" >> $GITHUB_OUTPUT
+
+      - name: Extracts Context for LLM
+        if: steps.find_dir.outputs.skip != 'true'
+        id: extract_ctx
+        run: |
+          echo "context<<EOF" >> $GITHUB_OUTPUT
+          ./.github/scripts/extract_ctx.sh "${{ steps.find_dir.outputs.dir }}" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+        shell: bash
+
+      - name: Generate Report with GitHub Models
+        if: steps.find_dir.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_DIR: ${{ steps.find_dir.outputs.dir }}
+          CTX: ${{ steps.extract_ctx.outputs.context }}
+        run: |
+          echo "$(cat "$TARGET_DIR/REQUIREMENTS.md")" > full_prompt.txt
+          echo "$CTX" >> full_prompt.txt
+
+          SYS_PROMPT="Роль: Ти студент технічного факультету. Твоє завдання - написати аналітичну частину звіту про виконання лабораторної, не потрібні формальності, одразу пояснюй як наданий код задовольняє умови завдання. Ти отримаєш вимоги завдання, та релевантні фрагменти коду"
+
+          gh models run openai/gpt-4o \
+            --system-prompt "$SYS_PROMPT" \
+            --temperature 1.0 \
+            "$(cat full_prompt.txt)" > "$TARGET_DIR/REVIEW.md"
+
+      - name: Commit REVIEW.md
+        if: steps.find_dir.outputs.skip != 'true'
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "docs: Add AI generated REVIEW.md"
+          file_pattern: "homework/*/REVIEW.md"
+
+      - name: Install Dependencies (pandoc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+
+      - name: Setup Fontist
+        uses: fontist/setup-fontist@v1
+
+      - name: Install Math Font
+        run: fontist install "Fira Math"
+
+      - name: Setup Typst
+        uses: typst-community/setup-typst@v3
+
+      - name: Get all parts
+        id: collector
+        run: |
+
+          # Get the directory of the last `REPORT.md`
+          REPORT_DIR=$(git diff --name-only origin/main...HEAD | grep "REPORT.md" | head -n 1 | xargs dirname)
+
+          # From directory get contents of report and cfg.yml from grandparent
+          REPORT=$(<"$REPORT_DIR/REPORT.md")
+          CFG="$REPORT_DIR/../cfg.yml"
+
+          # Get meta data to build pdf report
+          # 1. course
+          COURSE=$(yq '.name.uk' $CFG)
+          # 2. author
+          AUTHOR=$(yq '.whoami | "\(.surname.uk[0]) \(.first_name.uk[0]) \(.patronymic.uk[0])"' data.yaml)
+          # 3. addressee
+          ADDRESSEE=$(yq '.teacher | "\(.role) \(.surname) \(.first_name) \(.patronymic)"' $CFG)
+          # 4. Date
+          DATE=$(date -I)
+          # 5. Task number: {лаборатона #X}
+          if [[ "$REPORT_DIR" =~ ([0-9]+) ]]; then
+            WORK_NUM="${BASH_REMATCH[1]}"
+          else
+            echo "Could not find a lab number in $REPORT_DIR" >&2
+            exit 1
+          fi
+          WORK_TYPE=$(yq '.worktype // "Лабораторна"' "$CFG")
+          TASK="$WORK_TYPE робота $WORK_NUM"
+          # 6. Topic
+          TOPIC=$(grep -m 1 '^# ' $REPORT_DIR/REQUIREMENTS.md | cut -c 3-)
+          # 7. Get group number
+          GROUP=$(yq '.whoami.group[0]' data.yaml)
+          # 8. Title
+          TITLE="$TASK: $TOPIC"
+
+
+          # FILENAME
+          WHOAMI=$(yq '.whoami | .surname.en + "_" + .first_name.en' data.yaml)
+          FILENAME="${WHOAMI}_$(basename "${REPORT_DIR}")_$(yq '.name.en' "$CFG")"
+
+          {
+            echo "COURSE<<EOF"
+            echo "$COURSE"
+            echo "EOF"
+
+            echo "AUTHOR<<EOF"
+            echo "$AUTHOR"
+            echo "EOF"
+
+            echo "ADDRESSEE<<EOF"
+            echo "$ADDRESSEE"
+            echo "EOF"
+
+            echo "TITLE<<EOF"
+            echo "$TITLE"
+            echo "EOF"
+
+            echo "FILENAME=$FILENAME"
+            echo "DATE=$DATE"
+            echo "GROUP=$GROUP"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Copy head
+        with:
+          to: ${{ steps.collector.outputs.REPORT_DIR }}
+          name: ${{ steps.collector.outputs.FILENAME }}
+        run: cp head.typ "${report_dir}/${filename}.typ"
+
+      - name: Build pdf
+        if: steps.find_dir.outputs.skip != 'true'
+        env:
+          course: ${{ steps.collector.outputs.COURSE }}
+          author: ${{ steps.collector.outputs.AUTHOR }}
+          addressee: ${{ steps.collector.outputs.ADDRESSEE }}
+          title: ${{ steps.collector.outputs.TITLE }}
+          filename: ${{ steps.collector.outputs.FILENAME }}
+          date: ${{ steps.collector.outputs.DATE }}
+          group: ${{ steps.collector.outputs.GROUP }}
+        working-directory: ${{ steps.collector.outputs.REPORT_DIR }}
+        run: |
+          pandoc REVIEW.md -t typst >> ${filename}.typ
+          typst compile ${filename}.typ \
+            --input course=$course \
+            --input author=$author \
+            --input addressee=$addressee \
+            --input title=$title \
+            --input date=$date \
+            --input group=$group \
+            --root ${{ GITHUB_WORKSPACE }} \
+            &> /dev/null
+
+      - name: Commit Typst and Pdf files
+        if: steps.find_dir.outputs.skip != 'true'
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "docs: compile report"
+          file_pattern: ${{ steps.collector.outputs.REPORT_DIR }}
+
+      - name: Write Some Enveroment Values to temporary env file
+        env:
+          filename: ${{ steps.collector.outputs.FILENAME }}
+          dir: ${{ steps.collector.outputs.REPORT_DIR }}
+        run: |
+          echo "filename=$filename" > tmp.env
+          echo "dir=$dir" >> tmp.env
+
+      - name: Commit Env
+        if: steps.find_dir.outputs.skip != 'true'
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "env: some env"

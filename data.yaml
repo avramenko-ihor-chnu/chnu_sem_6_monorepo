@@ -1,0 +1,11 @@
+whoami:
+  surname:
+    uk: [Авраменко, Авраменка]
+    en: avramenko
+  first_name:
+    uk: [Ігор, Ігора]
+    en: ihor
+  patronymic:
+    uk: [Андрійович, Андрійовича]
+    en: andriyovich
+  group: [301, Б]

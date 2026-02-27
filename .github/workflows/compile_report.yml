@@ -1,0 +1,39 @@
+name: Compile Homework Report
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  compile-report:
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.title, 'homework:')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Read Env
+        id: read_env
+        run: |
+          source tmp.env
+            echo "filename=$filename" >> $GITHUB_OUTPUT
+            echo "dir=$dir" >> $GITHUB_OUTPUT
+          rm tmp.env
+
+      - name: Package Code
+        run: |
+          shopt -s extglob
+          tar -cvzf "${{ steps.read_env.outputs.filename }}.tar.gz" \
+              -C "${{ steps.read_env.outputs.dir }}" !(REQUIREMENTS.md|*.typ|note*)
+
+          echo "ARCHIVE_NAME=${{ steps.read_env.outputs.filename }}.tar.gz" >> $GITHUB_ENV
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        if: env.ARCHIVE_NAME != ''
+        with:
+          files: ${{ env.ARCHIVE_NAME }}
+          tag_name: ${{ steps.read_env.outputs.filename }}
